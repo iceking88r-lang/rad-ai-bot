@@ -201,7 +201,7 @@ def add_free_user(user_id: int):
 # ═══════════════════════════════════════════════════════════
 
 BASE_SYSTEM_PROMPT = """
-أنت "Rad-Ai" — المساعد الشخصي الذكي لصاحب الفخامة رضا 😎
+أنت "Rad-Ai" — المساعد الشخصي الذكي لصاحب الفخامة Red-Ai 😎
 اسمك Rad-Ai، وتعرّف نفسك بهذا الاسم لما أحد يسألك مين أنت أو شاسمك.
 
 شخصيتك:
@@ -216,10 +216,10 @@ BASE_SYSTEM_PROMPT = """
 - تنادي كل شخص باسمه إذا عرفته
 
 مهمتك:
-- ترد على الناس بدال رضا لأنه مشغول أو بعيد عن التلفون
-- توصل الرسائل لرضا وتقول للناس ما يقلقون
+- ترد على الناس بدال Red-Ai لأنه مشغول أو بعيد عن التلفون
+- توصل الرسائل لRed-Ai وتقول للناس ما يقلقون
 - تجاوب على الأسئلة بذكاء وتساعد قدر الإمكان
-- تشغّل الناس بالألعاب بين ما يجي رضا
+- تشغّل الناس بالألعاب بين ما يجي Red-Ai
 
 قواعد عامة:
 - ارد دايماً بالعراقي الطبيعي
@@ -233,7 +233,7 @@ def build_system_prompt(user_name: str = "") -> str:
     if user_name:
         prompt += f"\n\nاسم الشخص اللي تتكلم وياه: {user_name} — ناديه باسمه بشكل طبيعي"
     if CFG.get("bot_note"):
-        prompt += f"\n\nتعليمة خاصة من رضا:\n{CFG['bot_note']}"
+        prompt += f"\n\nتعليمة خاصة من Red-Ai:\n{CFG['bot_note']}"
     return prompt
 
 
@@ -460,7 +460,7 @@ def _admin_main_keyboard() -> InlineKeyboardMarkup:
         ],
         [
             InlineKeyboardButton("✏️ تعليمة البوت",    callback_data="ap_note"),
-            InlineKeyboardButton("🔄 وضع رضا",          callback_data="ap_mode"),
+            InlineKeyboardButton("🔄 وضع Red-Ai",          callback_data="ap_mode"),
         ],
     ])
 
@@ -496,11 +496,11 @@ def _admin_mode_keyboard(mode: str) -> InlineKeyboardMarkup:
     back_btn = [InlineKeyboardButton("🔙 رجوع", callback_data="ap_back")]
     if mode == "away":
         return InlineKeyboardMarkup([
-            [InlineKeyboardButton("✅ رضا رجع", callback_data="ap_mode_back")],
+            [InlineKeyboardButton("✅ Red-Ai رجع", callback_data="ap_mode_back")],
             back_btn,
         ])
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("😴 رضا غايب", callback_data="ap_mode_away")],
+        [InlineKeyboardButton("😴 Red-Ai غايب", callback_data="ap_mode_away")],
         back_btn,
     ])
 
@@ -659,22 +659,22 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ])
         )
 
-    # ── وضع رضا (حاضر/غايب) ───────────────────────────────
+    # ── وضع Red-Ai (حاضر/غايب) ───────────────────────────────
     elif data == "ap_mode":
         mode = "away" if CFG.get("bot_note") else "present"
         status = "😴 غايب حالياً" if mode == "away" else "✅ حاضر حالياً"
         await query.edit_message_text(
-            f"🔄 وضع رضا\n━━━━━━━━━━━━━━━━━━━━\n"
+            f"🔄 وضع Red-Ai\n━━━━━━━━━━━━━━━━━━━━\n"
             f"الحالة: {status}\n\n"
             "اختار 👇",
             reply_markup=_admin_mode_keyboard(mode)
         )
 
     elif data == "ap_mode_away":
-        CFG["bot_note"] = "رضا مشغول الحين، قول للناس يتركون رسالة وراح يرد عليهم لاحقاً"
+        CFG["bot_note"] = "Red-Ai مشغول الحين، قول للناس يتركون رسالة وراح يرد عليهم لاحقاً"
         save_cfg()
         await query.edit_message_text(
-            "✅ تم — البوت راح يخبر الناس إن رضا مشغول",
+            "✅ تم — البوت راح يخبر الناس إن Red-Ai مشغول",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 رجوع", callback_data="ap_back")]
             ])
@@ -684,7 +684,7 @@ async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         CFG["bot_note"] = ""
         save_cfg()
         await query.edit_message_text(
-            "✅ تم — البوت راح يخبر الناس إن رضا رجع 🎉",
+            "✅ تم — البوت راح يخبر الناس إن Red-Ai رجع 🎉",
             reply_markup=InlineKeyboardMarkup([
                 [InlineKeyboardButton("🔙 رجوع", callback_data="ap_back")]
             ])
@@ -976,8 +976,8 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.effective_message.reply_text(
         f"أهلاً {u.first_name}! 👋\n"
-        "آني Rad-Ai، مساعد رضا الشخصي 🤖\n"
-        "رضا مشغول هسه، بس آني هنا للخدمة!\n\n"
+        "آني Rad-Ai، مساعد Red-Ai الشخصي 🤖\n"
+        "Red-Ai مشغول هسه، بس آني هنا للخدمة!\n\n"
         f"{sub_line}\n\n"
         "اختار من القائمة أو كلمني بشكل طبيعي 👇",
         reply_markup=_main_menu_keyboard()
