@@ -58,3 +58,8 @@ externalPort = 3000
 [[ports]]
 localPort = 21940
 externalPort = 3001
+
+[userenv]
+
+[userenv.shared]
+ADMIN_ID = "5486686091"

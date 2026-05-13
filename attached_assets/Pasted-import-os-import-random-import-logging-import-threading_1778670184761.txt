@@ -686,6 +686,8 @@ if data == "sub_buy":
             f"مدة الاشتراك: 30 يوم"
         ),
         payload=f"subscription_{user_id}",
+        provider_token="",
+
         currency="XTR",
         prices=[LabeledPrice("اشتراك شهري", SUBSCRIPTION_STARS)],
     )
