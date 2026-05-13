@@ -1,0 +1,31 @@
+kind = "web"
+previewPath = "/rad-ai-dashboard/"
+title = "Red-AI Dashboard"
+version = "1.0.0"
+id = "artifacts/rad-ai-dashboard"
+router = "path"
+
+[[integratedSkills]]
+name = "react-vite"
+version = "1.0.0"
+
+[[services]]
+name = "web"
+paths = [ "/rad-ai-dashboard/" ]
+localPort = 21940
+
+[services.development]
+run = "pnpm --filter @workspace/rad-ai-dashboard run dev"
+
+[services.production]
+build = [ "pnpm", "--filter", "@workspace/rad-ai-dashboard", "run", "build" ]
+publicDir = "artifacts/rad-ai-dashboard/dist/public"
+serve = "static"
+
+[[services.production.rewrites]]
+from = "/*"
+to = "/index.html"
+
+[services.env]
+PORT = "21940"
+BASE_PATH = "/rad-ai-dashboard/"
