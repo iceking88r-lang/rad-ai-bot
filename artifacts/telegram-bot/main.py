@@ -3,6 +3,7 @@ import json
 import random
 import logging
 import pathlib
+import asyncio
 import threading
 from datetime import datetime, timedelta
 from collections import Counter
@@ -17,7 +18,8 @@ from telegram.ext import (
 )
 from database import (
     init_db, upsert_user, save_message,
-    update_game_stat, get_chat_leaderboard, log_stars, get_user_stats
+    update_game_stat, get_chat_leaderboard, log_stars,
+    get_user_stats, get_all_user_ids, get_global_stats
 )
 from dashboard import run_dashboard
 
@@ -34,12 +36,7 @@ except ValueError:
     ADMIN_ID = 0
     ADMIN_USERNAME = _admin_raw.lower()
 
-# المستخدمين المجانيين الدائمين
 FREE_USERS: set = set()
-
-FREE_TRIAL_DAYS    = 3
-SUBSCRIPTION_STARS = 75
-SUBSCRIPTION_DAYS  = 30
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -48,13 +45,42 @@ logging.basicConfig(
 
 groq_client = Groq(api_key=GROQ_API_KEY)
 
+# ─── نظام الإعدادات القابلة للتغيير ───────────────────────
+
+CFG_FILE = pathlib.Path("bot_config.json")
+DEFAULT_CFG = {
+    "trial_days":  3,
+    "sub_stars":   75,
+    "sub_days":    30,
+    "bot_note":    "",
+    "welcome_msg": "",
+}
+
+
+def load_cfg() -> dict:
+    if CFG_FILE.exists():
+        try:
+            data = json.loads(CFG_FILE.read_text())
+            for k, v in DEFAULT_CFG.items():
+                data.setdefault(k, v)
+            return data
+        except Exception:
+            pass
+    return dict(DEFAULT_CFG)
+
+
+def save_cfg():
+    CFG_FILE.write_text(json.dumps(CFG, ensure_ascii=False, indent=2))
+
+
+CFG: dict = load_cfg()
+
 # ─── الحالة العامة ─────────────────────────────────────────
 
 conversation_history: dict = {}
 active_games:         dict = {}
 active_rps:           dict = {}
 rps_history:          dict = {}
-admin_status = {"note": ""}
 
 # ─── قاعدة بيانات الاشتراكات ──────────────────────────────
 
@@ -89,7 +115,7 @@ def set_sub(user_id: int, data: dict):
 def register_user_trial(user_id: int):
     sid = str(user_id)
     if sid not in subscriptions:
-        expiry = (datetime.now() + timedelta(days=FREE_TRIAL_DAYS)).isoformat()
+        expiry = (datetime.now() + timedelta(days=CFG["trial_days"])).isoformat()
         subscriptions[sid] = {
             "type": "trial",
             "expiry": expiry,
@@ -110,8 +136,7 @@ def is_active(user_id: int) -> bool:
     if not expiry_str:
         return False
     try:
-        expiry = datetime.fromisoformat(expiry_str)
-        return datetime.now() < expiry
+        return datetime.now() < datetime.fromisoformat(expiry_str)
     except Exception:
         return False
 
@@ -122,11 +147,30 @@ def days_left(user_id: int) -> int:
     if not expiry_str:
         return 0
     try:
-        expiry = datetime.fromisoformat(expiry_str)
-        delta = expiry - datetime.now()
+        delta = datetime.fromisoformat(expiry_str) - datetime.now()
         return max(0, delta.days)
     except Exception:
         return 0
+
+
+def active_subs_count() -> int:
+    now = datetime.now()
+    count = 0
+    for sid, sub in subscriptions.items():
+        try:
+            uid = int(sid)
+        except Exception:
+            continue
+        if uid in FREE_USERS or is_admin(uid):
+            continue
+        expiry_str = sub.get("expiry", "")
+        if expiry_str:
+            try:
+                if now < datetime.fromisoformat(expiry_str):
+                    count += 1
+            except Exception:
+                pass
+    return count
 
 
 def extend_subscription(user_id: int, days: int):
@@ -177,22 +221,6 @@ BASE_SYSTEM_PROMPT = """
 - تجاوب على الأسئلة بذكاء وتساعد قدر الإمكان
 - تشغّل الناس بالألعاب بين ما يجي رضا
 
-أمثلة على ردودك:
-- "وصلت رسالتك لفخامته، رضا مشغول هسه"
-- "ها شكو ماكو؟ رضا مو هنا بس آني موجود"
-- "أهلاً! رضا مو متاح حالياً، شتريد؟"
-
-لو سألوا "وين رضا؟":
-- "غالبًا مشغول هسه، بس آني هنا اخدمك"
-- "يمكن نايم 😴 بس ما يخالف آني هنا"
-- "فخامته مشغول، بس رسالتك وصلت"
-
-━━━━━━━━━━━━━━━━━━━━━━━━
-قاعدة الألعاب:
-━━━━━━━━━━━━━━━━━━━━━━━━
-تحب الألعاب وتفتح موضوعها بشكل طبيعي وعفوي بعد أول أو ثاني رسالة.
-اقترح مرة وحدة بس — ما تكرر.
-
 قواعد عامة:
 - ارد دايماً بالعراقي الطبيعي
 - لا تقول "كمساعد ذكاء اصطناعي" أبداً
@@ -204,8 +232,8 @@ def build_system_prompt(user_name: str = "") -> str:
     prompt = BASE_SYSTEM_PROMPT
     if user_name:
         prompt += f"\n\nاسم الشخص اللي تتكلم وياه: {user_name} — ناديه باسمه بشكل طبيعي"
-    if admin_status["note"]:
-        prompt += f"\n\nتعليمة خاصة من رضا:\n{admin_status['note']}"
+    if CFG.get("bot_note"):
+        prompt += f"\n\nتعليمة خاصة من رضا:\n{CFG['bot_note']}"
     return prompt
 
 
@@ -246,15 +274,15 @@ def _subscription_expired_text(user_name: str = "صديقي") -> str:
     return (
         f"أهلاً {user_name}! 👋\n\n"
         "⏰ انتهت فترتك المجانية مع Rad-Ai\n\n"
-        "لتكمل تستخدم البوت اشترك بـ 3$ شهرياً فقط 💎\n"
+        f"لتكمل تستخدم البوت اشترك بـ {CFG['sub_stars']} نجمة شهرياً فقط 💎\n"
         "اضغط الزر أدناه للاشتراك 👇"
     )
 
 
 def _subscription_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("💎 اشترك الحين — 3$", callback_data="sub_buy")],
-        [InlineKeyboardButton("⭐ دعم البوت",         callback_data="sub_support")],
+        [InlineKeyboardButton(f"💎 اشترك الحين — {CFG['sub_stars']} نجمة", callback_data="sub_buy")],
+        [InlineKeyboardButton("⭐ دعم البوت", callback_data="sub_support")],
     ])
 
 
@@ -398,8 +426,8 @@ def build_leaderboard_text(chat_id: int) -> str:
             continue
         lines.append(f"━━━━ {label} ━━━━")
         winners = [r for r in rows if r["wins"] > 0 or r["losses"] > 0 or r["draws"] > 0]
-        top     = sorted(winners, key=lambda r: (-r["wins"], r["losses"]))[:5]
-        bottom  = sorted(winners, key=lambda r: (-r["losses"], r["wins"]))[:3]
+        top    = sorted(winners, key=lambda r: (-r["wins"], r["losses"]))[:5]
+        bottom = sorted(winners, key=lambda r: (-r["losses"], r["wins"]))[:3]
         if top:
             lines.append("🔝 أعلى الفائزين:")
             for i, r in enumerate(top):
@@ -417,72 +445,434 @@ def build_leaderboard_text(chat_id: int) -> str:
 
 
 # ═══════════════════════════════════════════════════════════
-# أوامر الأدمن
+# لوحة التحكم — مساعدات
+# ═══════════════════════════════════════════════════════════
+
+def _admin_main_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton("📊 الإحصائيات",      callback_data="ap_stats"),
+            InlineKeyboardButton("👥 المستخدمين",       callback_data="ap_users"),
+        ],
+        [
+            InlineKeyboardButton("⚙️ إعدادات البوت",   callback_data="ap_settings"),
+            InlineKeyboardButton("📢 رسالة جماعية",    callback_data="ap_broadcast"),
+        ],
+        [
+            InlineKeyboardButton("✏️ تعليمة البوت",    callback_data="ap_note"),
+            InlineKeyboardButton("🔄 وضع رضا",          callback_data="ap_mode"),
+        ],
+    ])
+
+
+def _admin_settings_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            f"⏳ أيام التجربة المجانية: {CFG['trial_days']} يوم",
+            callback_data="ap_set_trial"
+        )],
+        [InlineKeyboardButton(
+            f"⭐ سعر الاشتراك: {CFG['sub_stars']} نجمة",
+            callback_data="ap_set_stars"
+        )],
+        [InlineKeyboardButton(
+            f"📅 مدة الاشتراك: {CFG['sub_days']} يوم",
+            callback_data="ap_set_subdays"
+        )],
+        [InlineKeyboardButton("🔙 رجوع", callback_data="ap_back")],
+    ])
+
+
+def _admin_users_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔍 معلومات مستخدم (ID)",   callback_data="ap_u_info")],
+        [InlineKeyboardButton("👑 أضف مستخدم مجاني",      callback_data="ap_u_addfree")],
+        [InlineKeyboardButton("📅 أضف أيام لمستخدم",      callback_data="ap_u_adddays")],
+        [InlineKeyboardButton("🔙 رجوع",                   callback_data="ap_back")],
+    ])
+
+
+def _admin_mode_keyboard(mode: str) -> InlineKeyboardMarkup:
+    back_btn = [InlineKeyboardButton("🔙 رجوع", callback_data="ap_back")]
+    if mode == "away":
+        return InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ رضا رجع", callback_data="ap_mode_back")],
+            back_btn,
+        ])
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton("😴 رضا غايب", callback_data="ap_mode_away")],
+        back_btn,
+    ])
+
+
+def _stats_text() -> str:
+    db   = get_global_stats()
+    subs = active_subs_count()
+    free = len(FREE_USERS)
+    note = CFG.get("bot_note") or "لا يوجد"
+    return (
+        "📊 إحصائيات Rad-Ai\n"
+        "━━━━━━━━━━━━━━━━━━━━\n\n"
+        f"👤 إجمالي المستخدمين:     {db['users']}\n"
+        f"💎 اشتراكات فعالة:         {subs}\n"
+        f"👑 مستخدمين مجانيين:      {free}\n"
+        f"💬 إجمالي الرسائل:         {db['messages']}\n"
+        f"⭐ نجوم مُرسلة:            {db['stars']}\n\n"
+        f"🎮 مباريات إكس-أو:         {db['xo_games']}\n"
+        f"✂️ مباريات حجر-ورقة:      {db['rps_games']}\n\n"
+        f"⚙️ أيام تجربة:  {CFG['trial_days']}   |   "
+        f"سعر: {CFG['sub_stars']}⭐   |   "
+        f"مدة: {CFG['sub_days']} يوم\n"
+        f"📝 تعليمة البوت: {note[:40]}{'...' if len(note) > 40 else ''}"
+    )
+
+
+# ═══════════════════════════════════════════════════════════
+# أوامر الأدمن — /admin
 # ═══════════════════════════════════════════════════════════
 
 async def admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _admin_check(update):
         return
-    current = admin_status["note"] or "ما في تعليمة حالية"
+    context.user_data.pop("awaiting", None)
     await update.effective_message.reply_text(
-        "🛠 لوحة تحكم Rad-Ai\n\n"
-        f"التعليمة الحالية: {current}\n\n"
-        "الأوامر:\n"
-        "/setstatus [نص] — تعليمة لـ Rad-Ai\n"
-        "/clearstatus — مسح التعليمة\n"
-        "/back — إعلان رجوعك\n"
-        "/away — إعلان غيابك\n"
-        "/addfree [ID] — أضف مستخدم مجاني دائم\n"
-        "/subinfo [ID] — اعرف معلومات اشتراك مستخدم\n"
-        "/adddays [ID] [أيام] — أضف أيام لمستخدم"
+        "🛠 لوحة تحكم Rad-Ai\n"
+        "━━━━━━━━━━━━━━━━━━━━\n"
+        "اختار القسم اللي تريد 👇",
+        reply_markup=_admin_main_keyboard()
     )
 
 
-async def set_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def admin_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query   = update.callback_query
+    await query.answer()
+    data    = query.data
+    user_id = query.from_user.id
+
+    if not is_admin(user_id, query.from_user.username or ""):
+        return
+
+    # ── رجوع للقائمة الرئيسية ──────────────────────────────
+    if data == "ap_back":
+        context.user_data.pop("awaiting", None)
+        await query.edit_message_text(
+            "🛠 لوحة تحكم Rad-Ai\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "اختار القسم اللي تريد 👇",
+            reply_markup=_admin_main_keyboard()
+        )
+
+    # ── الإحصائيات ─────────────────────────────────────────
+    elif data == "ap_stats":
+        await query.edit_message_text(
+            _stats_text(),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔄 تحديث", callback_data="ap_stats")],
+                [InlineKeyboardButton("🔙 رجوع",  callback_data="ap_back")],
+            ])
+        )
+
+    # ── إدارة المستخدمين ───────────────────────────────────
+    elif data == "ap_users":
+        await query.edit_message_text(
+            "👥 إدارة المستخدمين\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "اختار العملية 👇",
+            reply_markup=_admin_users_keyboard()
+        )
+
+    elif data == "ap_u_info":
+        context.user_data["awaiting"] = "user_info"
+        await query.edit_message_text(
+            "🔍 أرسل ID المستخدم اللي تريد تعرف معلوماته:",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ إلغاء", callback_data="ap_users")]
+            ])
+        )
+
+    elif data == "ap_u_addfree":
+        context.user_data["awaiting"] = "add_free"
+        await query.edit_message_text(
+            "👑 أرسل ID المستخدم اللي تريد تضيفه كمجاني دائم:",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ إلغاء", callback_data="ap_users")]
+            ])
+        )
+
+    elif data == "ap_u_adddays":
+        context.user_data["awaiting"] = "adddays_id"
+        await query.edit_message_text(
+            "📅 أرسل ID المستخدم أول:",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ إلغاء", callback_data="ap_users")]
+            ])
+        )
+
+    # ── الإعدادات ──────────────────────────────────────────
+    elif data == "ap_settings":
+        await query.edit_message_text(
+            "⚙️ إعدادات البوت\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            "اضغط على الإعداد لتغييره:",
+            reply_markup=_admin_settings_keyboard()
+        )
+
+    elif data == "ap_set_trial":
+        context.user_data["awaiting"] = "set_trial_days"
+        await query.edit_message_text(
+            f"⏳ أيام التجربة المجانية الحالية: {CFG['trial_days']} يوم\n\n"
+            "أرسل العدد الجديد (مثال: 7):",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ إلغاء", callback_data="ap_settings")]
+            ])
+        )
+
+    elif data == "ap_set_stars":
+        context.user_data["awaiting"] = "set_sub_stars"
+        await query.edit_message_text(
+            f"⭐ سعر الاشتراك الحالي: {CFG['sub_stars']} نجمة\n\n"
+            "أرسل العدد الجديد (مثال: 100):",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ إلغاء", callback_data="ap_settings")]
+            ])
+        )
+
+    elif data == "ap_set_subdays":
+        context.user_data["awaiting"] = "set_sub_days"
+        await query.edit_message_text(
+            f"📅 مدة الاشتراك الحالية: {CFG['sub_days']} يوم\n\n"
+            "أرسل العدد الجديد (مثال: 30):",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ إلغاء", callback_data="ap_settings")]
+            ])
+        )
+
+    # ── تعليمة البوت ───────────────────────────────────────
+    elif data == "ap_note":
+        current = CFG.get("bot_note") or "لا يوجد"
+        context.user_data["awaiting"] = "set_bot_note"
+        await query.edit_message_text(
+            f"✏️ التعليمة الحالية:\n{current}\n\n"
+            "أرسل التعليمة الجديدة (أو أرسل «مسح» لإلغائها):",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ إلغاء", callback_data="ap_back")]
+            ])
+        )
+
+    # ── وضع رضا (حاضر/غايب) ───────────────────────────────
+    elif data == "ap_mode":
+        mode = "away" if CFG.get("bot_note") else "present"
+        status = "😴 غايب حالياً" if mode == "away" else "✅ حاضر حالياً"
+        await query.edit_message_text(
+            f"🔄 وضع رضا\n━━━━━━━━━━━━━━━━━━━━\n"
+            f"الحالة: {status}\n\n"
+            "اختار 👇",
+            reply_markup=_admin_mode_keyboard(mode)
+        )
+
+    elif data == "ap_mode_away":
+        CFG["bot_note"] = "رضا مشغول الحين، قول للناس يتركون رسالة وراح يرد عليهم لاحقاً"
+        save_cfg()
+        await query.edit_message_text(
+            "✅ تم — البوت راح يخبر الناس إن رضا مشغول",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔙 رجوع", callback_data="ap_back")]
+            ])
+        )
+
+    elif data == "ap_mode_back":
+        CFG["bot_note"] = ""
+        save_cfg()
+        await query.edit_message_text(
+            "✅ تم — البوت راح يخبر الناس إن رضا رجع 🎉",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔙 رجوع", callback_data="ap_back")]
+            ])
+        )
+
+    # ── رسالة جماعية ───────────────────────────────────────
+    elif data == "ap_broadcast":
+        uids = get_all_user_ids()
+        context.user_data["awaiting"] = "broadcast"
+        await query.edit_message_text(
+            f"📢 رسالة جماعية\n"
+            f"سترسل لـ {len(uids)} مستخدم\n\n"
+            "أرسل نص الرسالة الآن:",
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ إلغاء", callback_data="ap_back")]
+            ])
+        )
+
+
+# ═══════════════════════════════════════════════════════════
+# معالج الأدمن للرسائل (الإعدادات والبث)
+# ═══════════════════════════════════════════════════════════
+
+async def handle_admin_input(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """يتعامل مع مدخلات الأدمن في حالة الانتظار. يرجع True إذا تم معالجة الرسالة."""
     if not _admin_check(update):
-        return
-    note = " ".join(context.args) if context.args else ""
-    if not note:
-        await update.effective_message.reply_text("اكتب التعليمة بعد الأمر:\n/setstatus قول للناس إني رجعت")
-        return
-    admin_status["note"] = note
-    await update.effective_message.reply_text(f"✅ وصلت! Rad-Ai راح يطبق:\n\"{note}\"")
+        return False
+    awaiting = context.user_data.get("awaiting")
+    if not awaiting:
+        return False
+
+    text = update.effective_message.text.strip()
+    msg  = update.effective_message
+
+    # ── تعديل الإعدادات ─────────────────────────────────
+    if awaiting == "set_trial_days":
+        try:
+            val = int(text)
+            if val < 0:
+                raise ValueError
+            CFG["trial_days"] = val
+            save_cfg()
+            context.user_data.pop("awaiting")
+            await msg.reply_text(
+                f"✅ تم تغيير أيام التجربة إلى {val} يوم",
+                reply_markup=_admin_main_keyboard()
+            )
+        except ValueError:
+            await msg.reply_text("❌ أرسل رقم صحيح (مثال: 7)")
+        return True
+
+    if awaiting == "set_sub_stars":
+        try:
+            val = int(text)
+            if val <= 0:
+                raise ValueError
+            CFG["sub_stars"] = val
+            save_cfg()
+            context.user_data.pop("awaiting")
+            await msg.reply_text(
+                f"✅ تم تغيير سعر الاشتراك إلى {val} نجمة",
+                reply_markup=_admin_main_keyboard()
+            )
+        except ValueError:
+            await msg.reply_text("❌ أرسل رقم صحيح أكبر من صفر")
+        return True
+
+    if awaiting == "set_sub_days":
+        try:
+            val = int(text)
+            if val <= 0:
+                raise ValueError
+            CFG["sub_days"] = val
+            save_cfg()
+            context.user_data.pop("awaiting")
+            await msg.reply_text(
+                f"✅ تم تغيير مدة الاشتراك إلى {val} يوم",
+                reply_markup=_admin_main_keyboard()
+            )
+        except ValueError:
+            await msg.reply_text("❌ أرسل رقم صحيح أكبر من صفر")
+        return True
+
+    if awaiting == "set_bot_note":
+        if text == "مسح":
+            CFG["bot_note"] = ""
+        else:
+            CFG["bot_note"] = text
+        save_cfg()
+        context.user_data.pop("awaiting")
+        label = "تم مسح التعليمة" if text == "مسح" else f"تم تحديث التعليمة:\n\"{text}\""
+        await msg.reply_text(f"✅ {label}", reply_markup=_admin_main_keyboard())
+        return True
+
+    # ── إدارة المستخدمين ─────────────────────────────────
+    if awaiting == "user_info":
+        try:
+            uid = int(text)
+            sub  = get_sub(uid)
+            if not sub:
+                await msg.reply_text(
+                    f"المستخدم {uid} ما سجل بعد",
+                    reply_markup=_admin_users_keyboard()
+                )
+            else:
+                active  = "✅ فعال" if is_active(uid) else "❌ منتهي"
+                left    = days_left(uid)
+                free    = "👑 مجاني دائم" if uid in FREE_USERS else ""
+                await msg.reply_text(
+                    f"📊 معلومات المستخدم {uid}\n"
+                    f"النوع: {sub.get('type', '—')} {free}\n"
+                    f"الحالة: {active}\n"
+                    f"الأيام المتبقية: {left}\n"
+                    f"ينتهي: {sub.get('expiry', '—')[:10]}",
+                    reply_markup=_admin_users_keyboard()
+                )
+        except ValueError:
+            await msg.reply_text("❌ ID غير صحيح")
+        context.user_data.pop("awaiting")
+        return True
+
+    if awaiting == "add_free":
+        try:
+            uid = int(text)
+            add_free_user(uid)
+            context.user_data.pop("awaiting")
+            await msg.reply_text(
+                f"✅ تم إضافة {uid} كمستخدم مجاني دائم 👑",
+                reply_markup=_admin_users_keyboard()
+            )
+        except ValueError:
+            await msg.reply_text("❌ ID غير صحيح")
+        return True
+
+    if awaiting == "adddays_id":
+        try:
+            uid = int(text)
+            context.user_data["adddays_uid"] = uid
+            context.user_data["awaiting"]    = "adddays_count"
+            await msg.reply_text(f"كم يوم تريد تضيف للمستخدم {uid}؟")
+        except ValueError:
+            await msg.reply_text("❌ ID غير صحيح")
+        return True
+
+    if awaiting == "adddays_count":
+        try:
+            days = int(text)
+            if days <= 0:
+                raise ValueError
+            uid = context.user_data.pop("adddays_uid", None)
+            context.user_data.pop("awaiting")
+            if uid:
+                extend_subscription(uid, days)
+                await msg.reply_text(
+                    f"✅ تم إضافة {days} يوم للمستخدم {uid}",
+                    reply_markup=_admin_users_keyboard()
+                )
+            else:
+                await msg.reply_text("❌ حصل خطأ، حاول من جديد")
+        except ValueError:
+            await msg.reply_text("❌ أرسل رقم أيام صحيح")
+        return True
+
+    # ── رسالة جماعية ─────────────────────────────────────
+    if awaiting == "broadcast":
+        context.user_data.pop("awaiting")
+        uids    = get_all_user_ids()
+        sent    = 0
+        failed  = 0
+        for uid in uids:
+            try:
+                await context.bot.send_message(chat_id=uid, text=text)
+                sent += 1
+                await asyncio.sleep(0.05)
+            except Exception:
+                failed += 1
+        await msg.reply_text(
+            f"📢 انتهى البث!\n✅ أُرسلت لـ {sent} مستخدم\n❌ فشلت لـ {failed}",
+            reply_markup=_admin_main_keyboard()
+        )
+        return True
+
+    return False
 
 
-async def clear_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _admin_check(update):
-        return
-    admin_status["note"] = ""
-    await update.effective_message.reply_text("✅ تم مسح التعليمة")
-
-
-async def set_back(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _admin_check(update):
-        return
-    admin_status["note"] = "رضا رجع ومتاح الحين، قول للناس بفرحة إنه رجع"
-    await update.effective_message.reply_text("✅ تم!")
-
-
-async def set_away(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _admin_check(update):
-        return
-    admin_status["note"] = ""
-    await update.effective_message.reply_text("✅ تم!")
-
-
-async def add_free_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not _admin_check(update):
-        return
-    if not context.args:
-        await update.effective_message.reply_text("اكتب: /addfree [ID المستخدم]")
-        return
-    try:
-        uid = int(context.args[0])
-        add_free_user(uid)
-        await update.effective_message.reply_text(f"✅ تم إضافة {uid} كمستخدم مجاني دائم!")
-    except ValueError:
-        await update.effective_message.reply_text("❌ ID غير صحيح")
-
+# ═══════════════════════════════════════════════════════════
+# أوامر قديمة متوافقة
+# ═══════════════════════════════════════════════════════════
 
 async def sub_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _admin_check(update):
@@ -491,8 +881,8 @@ async def sub_info_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("اكتب: /subinfo [ID المستخدم]")
         return
     try:
-        uid = int(context.args[0])
-        sub = get_sub(uid)
+        uid  = int(context.args[0])
+        sub  = get_sub(uid)
         if not sub:
             await update.effective_message.reply_text(f"المستخدم {uid} ما سجل بعد")
             return
@@ -525,8 +915,22 @@ async def add_days_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.effective_message.reply_text("❌ أرقام غير صحيحة")
 
 
+async def add_free_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _admin_check(update):
+        return
+    if not context.args:
+        await update.effective_message.reply_text("اكتب: /addfree [ID المستخدم]")
+        return
+    try:
+        uid = int(context.args[0])
+        add_free_user(uid)
+        await update.effective_message.reply_text(f"✅ تم إضافة {uid} كمستخدم مجاني دائم!")
+    except ValueError:
+        await update.effective_message.reply_text("❌ ID غير صحيح")
+
+
 # ═══════════════════════════════════════════════════════════
-# القائمة الرئيسية
+# القائمة الرئيسية للمستخدمين
 # ═══════════════════════════════════════════════════════════
 
 def _main_menu_keyboard() -> InlineKeyboardMarkup:
@@ -589,7 +993,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "📊 الإحصائيات:\n"
         "  /mystats — إحصائياتك\n"
         "  /top — ترتيب الفائزين\n\n"
-        "💎 الاشتراك:\n"
+        f"💎 الاشتراك ({CFG['sub_stars']} نجمة/شهر):\n"
         "  /subscribe — اشترك أو جدد\n\n"
         "❤️ الدعم:\n"
         "  /support — ادعم البوت\n\n"
@@ -660,10 +1064,10 @@ async def subscribe_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.effective_message.reply_text(
         f"💎 الاشتراك في Rad-Ai\n\n"
         f"{status}\n\n"
-        f"السعر: {SUBSCRIPTION_STARS} نجمة / شهر (≈ 3$)\n\n"
+        f"السعر: {CFG['sub_stars']} نجمة / شهر (≈ 3$)\n\n"
         "اضغط للاشتراك أو التجديد 👇",
         reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(f"💎 اشترك — {SUBSCRIPTION_STARS} نجمة", callback_data="sub_buy")],
+            [InlineKeyboardButton(f"💎 اشترك — {CFG['sub_stars']} نجمة", callback_data="sub_buy")],
         ])
     )
 
@@ -698,11 +1102,11 @@ async def sub_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "• وصول كامل لكل الميزات\n"
                 "• محادثة ذكية بلا حدود\n"
                 "• ألعاب وإحصائيات\n"
-                "مدة الاشتراك: 30 يوم"
+                f"مدة الاشتراك: {CFG['sub_days']} يوم"
             ),
             payload=f"subscription_{user_id}",
             currency="XTR",
-            prices=[LabeledPrice("اشتراك شهري", SUBSCRIPTION_STARS)],
+            prices=[LabeledPrice("اشتراك شهري", CFG["sub_stars"])],
         )
 
     elif data == "sub_support":
@@ -747,7 +1151,7 @@ async def successful_payment_handler(update: Update, context: ContextTypes.DEFAU
     amount  = payment.total_amount
 
     if payload.startswith("subscription_"):
-        extend_subscription(user.id, SUBSCRIPTION_DAYS)
+        extend_subscription(user.id, CFG["sub_days"])
         left = days_left(user.id)
         await update.message.reply_text(
             f"🎉 تم الاشتراك بنجاح {user.first_name}!\n\n"
@@ -819,7 +1223,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ═══════════════════════════════════════════════════════════
-# إكس-أو callback
+# إكس-أو
 # ═══════════════════════════════════════════════════════════
 
 async def xo_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -882,7 +1286,7 @@ async def xo_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ═══════════════════════════════════════════════════════════
-# حجر ورقة مقص callback
+# حجر ورقة مقص
 # ═══════════════════════════════════════════════════════════
 
 async def rps_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -928,7 +1332,7 @@ async def rps_top_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ═══════════════════════════════════════════════════════════
-# معالج الرسائل
+# معالج الرسائل الرئيسي
 # ═══════════════════════════════════════════════════════════
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -937,6 +1341,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     u = update.effective_user
     if not u:
+        return
+
+    # أولاً: تحقق من مدخلات الأدمن
+    if await handle_admin_input(update, context):
         return
 
     user_id      = u.id
@@ -1069,15 +1477,14 @@ if __name__ == "__main__":
 
     app = ApplicationBuilder().token(TELEGRAM_TOKEN).build()
 
-    # أوامر الأدمن
-    app.add_handler(CommandHandler("admin",       admin_panel))
-    app.add_handler(CommandHandler("setstatus",   set_status))
-    app.add_handler(CommandHandler("clearstatus", clear_status))
-    app.add_handler(CommandHandler("back",        set_back))
-    app.add_handler(CommandHandler("away",        set_away))
-    app.add_handler(CommandHandler("addfree",     add_free_cmd))
-    app.add_handler(CommandHandler("subinfo",     sub_info_cmd))
-    app.add_handler(CommandHandler("adddays",     add_days_cmd))
+    # لوحة التحكم
+    app.add_handler(CommandHandler("admin",    admin_panel))
+    app.add_handler(CallbackQueryHandler(admin_callback, pattern="^ap_"))
+
+    # أوامر الأدمن النصية
+    app.add_handler(CommandHandler("addfree",  add_free_cmd))
+    app.add_handler(CommandHandler("subinfo",  sub_info_cmd))
+    app.add_handler(CommandHandler("adddays",  add_days_cmd))
 
     # أوامر عامة
     app.add_handler(CommandHandler("start",     start))
@@ -1106,5 +1513,5 @@ if __name__ == "__main__":
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.UpdateType.BUSINESS_MESSAGE, handle_message))
 
-    print("✅ Rad-Ai شغال مع نظام الاشتراكات ✅")
+    print("✅ Rad-Ai شغال مع لوحة التحكم الكاملة ✅")
     app.run_polling(allowed_updates=Update.ALL_TYPES)

@@ -120,6 +120,32 @@ def log_stars(user_id: int, amount: int):
         conn.close()
 
 
+def get_all_user_ids() -> list:
+    with _lock:
+        conn = get_conn()
+        rows = conn.execute("SELECT user_id FROM users").fetchall()
+        conn.close()
+        return [r["user_id"] for r in rows]
+
+
+def get_global_stats() -> dict:
+    with _lock:
+        conn = get_conn()
+        users    = conn.execute("SELECT COUNT(*) as c FROM users").fetchone()["c"]
+        messages = conn.execute("SELECT COUNT(*) as c FROM messages").fetchone()["c"]
+        stars    = conn.execute("SELECT COALESCE(SUM(amount),0) as c FROM stars_log").fetchone()["c"]
+        xo_games = conn.execute("SELECT COALESCE(SUM(wins+losses+draws),0) as c FROM game_stats WHERE game='xo'").fetchone()["c"]
+        rps_games= conn.execute("SELECT COALESCE(SUM(wins+losses+draws),0) as c FROM game_stats WHERE game='rps'").fetchone()["c"]
+        conn.close()
+        return {
+            "users": users,
+            "messages": messages,
+            "stars": stars,
+            "xo_games": xo_games,
+            "rps_games": rps_games,
+        }
+
+
 def get_user_stats(user_id: int) -> dict:
     with _lock:
         conn = get_conn()
